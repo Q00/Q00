@@ -1,22 +1,11 @@
+import { DurableObject } from "cloudflare:workers";
+
 const GITHUB_USER = "Q00";
 const PROFILE_URL = `https://github.com/${GITHUB_USER}`;
 const RAW_BASE = `https://raw.githubusercontent.com/${GITHUB_USER}/${GITHUB_USER}/main/assets`;
-const STATE_KEY = `state:${GITHUB_USER}`;
 const VALID_CLIPS = new Set(["walk", "cheer", "wave", "deliver", "sleep"]);
 const ACTION_TTL_MS = 45_000;
 const GH_REFRESH_MS = 10 * 60_000;
-
-const DEFAULT_STATE = {
-  acorns: 0,
-  waves: 0,
-  deliveries: 0,
-  mood: "walk",
-  moodUntil: 0,
-  lastActionAt: 0,
-  ghCommitsToday: null,
-  ghCheckedAt: 0,
-  version: 1,
-};
 
 function escXml(str) {
   return String(str)
@@ -61,23 +50,105 @@ function computeBondLevel(state) {
   return 1;
 }
 
-async function readState(env) {
-  try {
-    const raw = await env.POMI_KV.get(STATE_KEY, { type: "json" });
-    if (raw && typeof raw === "object") {
-      return { ...DEFAULT_STATE, ...raw };
-    }
-  } catch (err) {
-    console.error(JSON.stringify({ event: "kv_read_error", error: String(err) }));
+export class PomiState extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    ctx.blockConcurrencyWhile(async () => {
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS state (
+          id INTEGER PRIMARY KEY CHECK (id = 1),
+          acorns INTEGER NOT NULL DEFAULT 0,
+          waves INTEGER NOT NULL DEFAULT 0,
+          deliveries INTEGER NOT NULL DEFAULT 0,
+          mood TEXT NOT NULL DEFAULT 'walk',
+          mood_until INTEGER NOT NULL DEFAULT 0,
+          last_action_at INTEGER NOT NULL DEFAULT 0,
+          gh_commits_today INTEGER,
+          gh_checked_at INTEGER NOT NULL DEFAULT 0,
+          version INTEGER NOT NULL DEFAULT 1
+        )
+      `);
+      const rows = this.ctx.storage.sql.exec("SELECT id FROM state WHERE id = 1").toArray();
+      if (rows.length === 0) {
+        let acorns = 0, waves = 0, deliveries = 0, version = 1;
+        try {
+          const old = await env.POMI_KV.get(`state:${GITHUB_USER}`, { type: "json" });
+          if (old && typeof old === "object") {
+            acorns = Number(old.acorns || 0);
+            waves = Number(old.waves || 0);
+            deliveries = Number(old.deliveries || 0);
+            version = Math.max(1, Number(old.version || 1));
+          }
+        } catch {}
+        this.ctx.storage.sql.exec(
+          `INSERT INTO state (id, acorns, waves, deliveries, mood, mood_until, last_action_at, gh_commits_today, gh_checked_at, version)
+           VALUES (1, ?, ?, ?, 'walk', 0, 0, NULL, 0, ?)`,
+          acorns, waves, deliveries, version
+        );
+      }
+    });
   }
-  return { ...DEFAULT_STATE };
+
+  _rowToState(r) {
+    return {
+      acorns: Number(r.acorns || 0),
+      waves: Number(r.waves || 0),
+      deliveries: Number(r.deliveries || 0),
+      mood: String(r.mood || "walk"),
+      moodUntil: Number(r.mood_until || 0),
+      lastActionAt: Number(r.last_action_at || 0),
+      ghCommitsToday: r.gh_commits_today === null || r.gh_commits_today === undefined ? null : Number(r.gh_commits_today),
+      ghCheckedAt: Number(r.gh_checked_at || 0),
+      version: Number(r.version || 1),
+    };
+  }
+
+  async getState() {
+    const r = this.ctx.storage.sql.exec("SELECT * FROM state WHERE id = 1").one();
+    return this._rowToState(r);
+  }
+
+  async recordAction(type) {
+    const cur = await this.getState();
+    const nowMs = Date.now();
+    let acorns = cur.acorns;
+    let waves = cur.waves;
+    let deliveries = cur.deliveries;
+    let mood = "cheer";
+    if (type === "wave") {
+      waves += 1;
+      mood = "wave";
+    } else if (type === "deliver") {
+      deliveries += 1;
+      mood = "deliver";
+    } else {
+      acorns += 1;
+      mood = "cheer";
+    }
+    const moodUntil = nowMs + ACTION_TTL_MS;
+    const version = cur.version + 1;
+    this.ctx.storage.sql.exec(
+      `UPDATE state
+       SET acorns = ?, waves = ?, deliveries = ?, mood = ?, mood_until = ?, last_action_at = ?, version = ?
+       WHERE id = 1`,
+      acorns, waves, deliveries, mood, moodUntil, nowMs, version
+    );
+    return this.getState();
+  }
+
+  async setCommits(commits, checkedAt) {
+    this.ctx.storage.sql.exec(
+      "UPDATE state SET gh_commits_today = ?, gh_checked_at = ? WHERE id = 1",
+      commits, checkedAt
+    );
+  }
 }
 
-async function refreshGitHubCommits(env, state) {
+async function refreshGitHubCommits(stub) {
   try {
     const res = await fetch(`https://api.github.com/users/${GITHUB_USER}/events/public?per_page=30`, {
       headers: {
-        "User-Agent": "pomi-readme-worker/1.0",
+        "User-Agent": "pomi-readme-worker/2.0",
         Accept: "application/vnd.github+json",
       },
     });
@@ -94,10 +165,7 @@ async function refreshGitHubCommits(env, state) {
         }
       }
     }
-    const latest = await readState(env);
-    latest.ghCommitsToday = commits;
-    latest.ghCheckedAt = Date.now();
-    await env.POMI_KV.put(STATE_KEY, JSON.stringify(latest));
+    await stub.setCommits(commits, Date.now());
   } catch (err) {
     console.error(JSON.stringify({ event: "gh_refresh_error", error: String(err) }));
   }
@@ -106,8 +174,6 @@ async function refreshGitHubCommits(env, state) {
 async function getClipBytes(env, ctx, clip) {
   const safeClip = VALID_CLIPS.has(clip) ? clip : "walk";
   const kvKey = `asset:${safeClip}`;
-
-  // 1. Fast edge-cached KV lookup
   try {
     const cached = await env.POMI_KV.get(kvKey, { type: "arrayBuffer", cacheTtl: 86400 });
     if (cached && cached.byteLength > 1024) {
@@ -116,21 +182,11 @@ async function getClipBytes(env, ctx, clip) {
   } catch (err) {
     console.error(JSON.stringify({ event: "asset_kv_read_error", clip: safeClip, error: String(err) }));
   }
-
-  // 2. Fetch from GitHub raw and warm KV in background
   const rawUrl = `${RAW_BASE}/pomi-${safeClip}.webp`;
-  const upstream = await fetch(rawUrl, {
-    headers: { "User-Agent": "pomi-readme-worker/1.0" },
-  });
-  if (!upstream.ok) {
-    throw new Error(`Failed to fetch ${rawUrl}: ${upstream.status}`);
-  }
+  const upstream = await fetch(rawUrl, { headers: { "User-Agent": "pomi-readme-worker/2.0" } });
+  if (!upstream.ok) throw new Error(`Failed to fetch ${rawUrl}: ${upstream.status}`);
   const buf = await upstream.arrayBuffer();
-  ctx.waitUntil(
-    env.POMI_KV.put(kvKey, buf).catch((err) => {
-      console.error(JSON.stringify({ event: "asset_kv_write_error", clip: safeClip, error: String(err) }));
-    })
-  );
+  ctx.waitUntil(env.POMI_KV.put(kvKey, buf).catch(() => {}));
   return buf;
 }
 
@@ -183,21 +239,21 @@ function buildStatusSvg(state, theme) {
   <circle class="dot" cx="24" cy="24" r="4.5" fill="${dotColor}"/>
   <text class="txt" x="39" y="29" font-size="14" font-weight="600" fill="${textMain}">${escXml(speech)}</text>
 
-  <text class="mono" x="424" y="29" font-size="13" font-weight="600" fill="${textSub}" text-anchor="end">🌰 ${escXml(acorns)}</text>
-  <text class="mono" x="518" y="29" font-size="13" font-weight="600" fill="${textSub}" text-anchor="end">👋 ${escXml(waves)}</text>
+  <text class="mono" x="446" y="29" font-size="13" font-weight="600" fill="${textSub}" text-anchor="end">🌰 ${escXml(acorns)}</text>
+  <text class="mono" x="524" y="29" font-size="13" font-weight="600" fill="${textSub}" text-anchor="end">👋 ${escXml(waves)}</text>
 
-  <rect x="540" y="11" width="84" height="26" rx="13" fill="${badgeBg}"/>
-  <text class="mono" x="582" y="28.5" font-size="12" font-weight="700" fill="${badgeText}" text-anchor="middle">Bond Lv.${bond}</text>
+  <rect x="542" y="11" width="82" height="26" rx="13" fill="${badgeBg}"/>
+  <text class="mono" x="583" y="28.5" font-size="12" font-weight="700" fill="${badgeText}" text-anchor="middle">Bond Lv.${bond}</text>
 </svg>`;
 }
 
 function buildButtonSvg(type, theme) {
   const dark = theme !== "light";
   const presets = {
-    acorn: { label: "🌰  도토리 주기", w: 146, accent: dark ? "#F5C451" : "#B5780B", bg: dark ? "#161B22" : "#FFFFFF", border: dark ? "#4A3D1D" : "#E3C884", fg: dark ? "#F7D88B" : "#7A4E04" },
-    wave: { label: "👋  인사하기", w: 132, accent: dark ? "#C5A3F7" : "#7C4DCC", bg: dark ? "#161B22" : "#FFFFFF", border: dark ? "#3F325C" : "#D3C2F2", fg: dark ? "#DCC8FC" : "#532F96" },
-    deliver: { label: "💌  편지 배달", w: 136, accent: dark ? "#FF9E7D" : "#C94D28", bg: dark ? "#161B22" : "#FFFFFF", border: dark ? "#523228" : "#F0C3B4", fg: dark ? "#FFC3AE" : "#9E3516" },
-    pomi: { label: "✨  Pomi 만나기 ↗", w: 162, accent: dark ? "#32E69F" : "#0D8A5B", bg: dark ? "#0F291E" : "#E8FBF3", border: dark ? "#1F6F4F" : "#8DE0BE", fg: dark ? "#32E69F" : "#096B46" },
+    acorn: { label: "🌰  도토리 주기", w: 146, bg: dark ? "#161B22" : "#FFFFFF", border: dark ? "#4A3D1D" : "#E3C884", fg: dark ? "#F7D88B" : "#7A4E04" },
+    wave: { label: "👋  인사하기", w: 132, bg: dark ? "#161B22" : "#FFFFFF", border: dark ? "#3F325C" : "#D3C2F2", fg: dark ? "#DCC8FC" : "#532F96" },
+    deliver: { label: "💌  편지 배달", w: 136, bg: dark ? "#161B22" : "#FFFFFF", border: dark ? "#523228" : "#F0C3B4", fg: dark ? "#FFC3AE" : "#9E3516" },
+    pomi: { label: "✨  Pomi 만나기 ↗", w: 162, bg: dark ? "#0F291E" : "#E8FBF3", border: dark ? "#1F6F4F" : "#8DE0BE", fg: dark ? "#32E69F" : "#096B46" },
   };
   const cfg = presets[type] || presets.acorn;
   return `<?xml version="1.0" encoding="UTF-8"?>
@@ -220,10 +276,10 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname;
+    const stub = env.POMI_STATE.getByName(GITHUB_USER);
 
-    // 1. Live transparent 3D WebGL Pomi animated WebP
     if (path === "/pomi.webp" || path === "/stage.webp") {
-      const state = await readState(env);
+      const state = await stub.getState();
       const forcedClip = url.searchParams.get("clip");
       const { clip } = forcedClip && VALID_CLIPS.has(forcedClip)
         ? { clip: forcedClip }
@@ -235,7 +291,7 @@ export default {
           status: 200,
           headers: {
             "Content-Type": "image/webp",
-            ETag: `"pomi-${clip}-v${state.version || 1}"`,
+            ETag: `"pomi-${clip}-v${state.version}"`,
             "X-Pomi-Clip": clip,
             ...NO_CACHE_HEADERS,
           },
@@ -246,13 +302,12 @@ export default {
       }
     }
 
-    // 2. Live speech bubble & stats SVG (supports theme=dark|light)
     if (path === "/status.svg") {
-      const state = await readState(env);
+      const state = await stub.getState();
       const theme = url.searchParams.get("theme") === "light" ? "light" : "dark";
       const nowMs = Date.now();
       if (nowMs - (state.ghCheckedAt || 0) > GH_REFRESH_MS) {
-        ctx.waitUntil(refreshGitHubCommits(env, state));
+        ctx.waitUntil(refreshGitHubCommits(stub));
       }
       const { clip } = resolveClip(state, nowMs);
       const svg = buildStatusSvg(state, theme);
@@ -260,13 +315,12 @@ export default {
         status: 200,
         headers: {
           "Content-Type": "image/svg+xml; charset=utf-8",
-          ETag: `"status-${theme}-${clip}-v${state.version || 1}-${Math.floor(nowMs / 60000)}"`,
+          ETag: `"status-${theme}-${clip}-v${state.version}-${Math.floor(nowMs / 60000)}"`,
           ...NO_CACHE_HEADERS,
         },
       });
     }
 
-    // 3. Matching interactive pill button SVGs
     if (path === "/btn.svg") {
       const type = url.searchParams.get("type") || "acorn";
       const theme = url.searchParams.get("theme") === "light" ? "light" : "dark";
@@ -279,45 +333,29 @@ export default {
       });
     }
 
-    // 4. Interactive click action -> mutate KV state -> instant 302 back to github.com/Q00
     if (path === "/act") {
       const purpose = (request.headers.get("Sec-Purpose") || request.headers.get("Purpose") || "").toLowerCase();
       const isPrefetch = purpose.includes("prefetch") || request.method === "HEAD";
       const type = url.searchParams.get("type") || "acorn";
 
+      let redirectUrl = PROFILE_URL;
       if (!isPrefetch && request.method === "GET") {
-        const state = await readState(env);
-        const nowMs = Date.now();
-        if (type === "wave") {
-          state.waves = (state.waves || 0) + 1;
-          state.mood = "wave";
-        } else if (type === "deliver") {
-          state.deliveries = (state.deliveries || 0) + 1;
-          state.mood = "deliver";
-        } else {
-          state.acorns = (state.acorns || 0) + 1;
-          state.mood = "cheer";
-        }
-        state.moodUntil = nowMs + ACTION_TTL_MS;
-        state.lastActionAt = nowMs;
-        state.version = (state.version || 1) + 1;
-
-        await env.POMI_KV.put(STATE_KEY, JSON.stringify(state));
-        console.log(JSON.stringify({ event: "pomi_act", type, mood: state.mood, acorns: state.acorns, waves: state.waves }));
+        const state = await stub.recordAction(type);
+        redirectUrl = `${PROFILE_URL}?pomi=${state.version}`;
+        console.log(JSON.stringify({ event: "pomi_act", type, mood: state.mood, acorns: state.acorns, waves: state.waves, version: state.version }));
       }
 
       return new Response(null, {
         status: 302,
         headers: {
-          Location: PROFILE_URL,
+          Location: redirectUrl,
           ...NO_CACHE_HEADERS,
         },
       });
     }
 
-    // 5. Health / JSON status
     if (path === "/state.json") {
-      const state = await readState(env);
+      const state = await stub.getState();
       const { clip, activeAction } = resolveClip(state);
       return Response.json({ ...state, currentClip: clip, activeAction, bond: computeBondLevel(state) }, { headers: NO_CACHE_HEADERS });
     }
